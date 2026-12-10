@@ -1,0 +1,7 @@
+[Unit]
+Description=OnWebs mail — refresh mailbox usage table for the panels
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/onwebs-mailctl usage
+ExecStartPost=/usr/local/sbin/onwebs-mailctl gc

@@ -1,0 +1,17 @@
+-- Create the two DB users (run after schema.sql). Replace the placeholders with long random passwords
+-- and keep them in $SECRETS_DIR/db.env as MAILAPP_PASS=... and MAILSRV_PASS=...
+CREATE USER IF NOT EXISTS 'mailapp'@'127.0.0.1' IDENTIFIED BY '__MAILAPP_PASS__';
+CREATE USER IF NOT EXISTS 'mailapp'@'localhost' IDENTIFIED BY '__MAILAPP_PASS__';
+CREATE USER IF NOT EXISTS 'mailsrv'@'127.0.0.1' IDENTIFIED BY '__MAILSRV_PASS__';
+CREATE USER IF NOT EXISTS 'mailsrv'@'localhost' IDENTIFIED BY '__MAILSRV_PASS__';
+-- web app: CRUD on its own tables, no DDL
+GRANT SELECT, INSERT, UPDATE, DELETE ON onwebs_mail.domains   TO 'mailapp'@'127.0.0.1', 'mailapp'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON onwebs_mail.mailboxes TO 'mailapp'@'127.0.0.1', 'mailapp'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON onwebs_mail.aliases   TO 'mailapp'@'127.0.0.1', 'mailapp'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON onwebs_mail.admins    TO 'mailapp'@'127.0.0.1', 'mailapp'@'localhost';
+GRANT SELECT, DELETE ON onwebs_mail.quota_usage               TO 'mailapp'@'127.0.0.1', 'mailapp'@'localhost';
+GRANT SELECT, INSERT, DELETE ON onwebs_mail.login_attempts    TO 'mailapp'@'127.0.0.1', 'mailapp'@'localhost';
+GRANT SELECT, INSERT ON onwebs_mail.audit_log                 TO 'mailapp'@'127.0.0.1', 'mailapp'@'localhost';
+-- Postfix / Dovecot / root helper: read everything, write only usage counters
+GRANT SELECT ON onwebs_mail.* TO 'mailsrv'@'127.0.0.1', 'mailsrv'@'localhost';
+GRANT INSERT, UPDATE, DELETE ON onwebs_mail.quota_usage TO 'mailsrv'@'127.0.0.1', 'mailsrv'@'localhost';

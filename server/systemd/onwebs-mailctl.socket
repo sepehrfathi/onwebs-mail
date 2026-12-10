@@ -1,0 +1,13 @@
+[Unit]
+Description=OnWebs mail panel root helper socket
+
+[Socket]
+ListenStream=/run/onwebs-mailctl.sock
+SocketUser=root
+SocketGroup=webmail
+SocketMode=0660
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

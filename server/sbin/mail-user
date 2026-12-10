@@ -1,0 +1,74 @@
+#!/bin/bash
+# onwebs mail users (ویرا وب آریا) — virtual mailboxes in MariaDB onwebs_mail (since webmail project, 2026-12-10)
+#   mail-user add <user> [domain] [quotaMB]  create mailbox, random password -> /root/.secrets/mail/<user>@<domain>.txt (600)
+#   mail-user passwd <user> [domain]         new random password (same file)
+#   mail-user del <user> [domain]            remove mailbox (Maildir moved aside, kept 30 days)
+#   mail-user list [domain]                  list mailboxes with usage / quota
+#   mail-user quota <user> <domain> <MB>     set quota (0 = unlimited)
+#   mail-user domains                        list mail domains
+# The web panel (the web admin panel (/admin)) manages the same data. Passwords/hashes are never printed.
+set -euo pipefail
+umask 077
+SECRETS=/root/.secrets/mail
+LOG=/var/log/onwebs-mail.log
+[ -f /etc/onwebs-mail/install.env ] && . /etc/onwebs-mail/install.env
+DEF_DOMAIN=${DEFAULT_DOMAIN:-}
+DB=onwebs_mail
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+log(){ echo "$(date '+%F %T') $*" >> "$LOG"; echo "$*"; }
+valid_user(){ [[ "$1" =~ ^[a-z0-9][a-z0-9._+-]{0,63}$ ]] || { echo "invalid user name: $1" >&2; exit 2; }; }
+valid_domain(){ [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { echo "invalid domain: $1" >&2; exit 2; }; }
+sql(){ mysql -N -B "$DB" "$@"; }
+domain_id(){ sql -e "SELECT id FROM domains WHERE name='$1'"; }
+has_user(){ [ -n "$(sql -e "SELECT id FROM mailboxes WHERE email='$1@$2'")" ]; }
+gen_pass(){ # $1 user $2 domain -> secret file; hash on stdout
+  local pw; pw=$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-16)
+  install -d -m 700 "$SECRETS"
+  printf 'login: %s@%s\npassword: %s\nWebmail: https://%s\nIMAP/POP3: %s 993/995 SSL — SMTP: %s 465 SSL or 587 STARTTLS\n' "$1" "$2" "$pw" "${WEBMAIL_HOST:-}" "${MAIL_HOST:-}" "${MAIL_HOST:-}" > "$SECRETS/$1@$2.txt"
+  chmod 600 "$SECRETS/$1@$2.txt"
+  doveadm pw -s SHA512-CRYPT -p "$pw"
+}
+cmd=${1:-}; shift || true
+case "$cmd" in
+  add|passwd)
+    u=${1:?user}; d=${2:-$DEF_DOMAIN}; u=${u,,}; d=${d,,}; valid_user "$u"; valid_domain "$d"
+    did=$(domain_id "$d"); [ -n "$did" ] || { echo "no such mail domain: $d (add it in the panel first)" >&2; exit 3; }
+    if [ "$cmd" = add ] && has_user "$u" "$d"; then echo "exists: $u@$d" >&2; exit 3; fi
+    if [ "$cmd" = passwd ] && ! has_user "$u" "$d"; then echo "no such mailbox: $u@$d" >&2; exit 3; fi
+    h=$(gen_pass "$u" "$d")
+    [[ "$h" =~ ^[A-Za-z0-9{}\$./=+-]+$ ]] || { echo "hash error" >&2; exit 4; }
+    if [ "$cmd" = add ]; then
+      q=${3:-$(sql -e "SELECT default_quota_mb FROM domains WHERE id=$did")}; [[ "$q" =~ ^[0-9]+$ ]] || q=0
+      sql -e "INSERT INTO mailboxes(domain_id,local_part,email,password,quota_mb,password_changed_at) VALUES($did,'$u','$u@$d','$h',$q,NOW())"
+    else
+      sql -e "UPDATE mailboxes SET password='$h', password_changed_at=NOW() WHERE email='$u@$d'"
+      onwebs-mailctl kick "$u@$d" >/dev/null || true
+    fi
+    unset h
+    log "$cmd $u@$d (password in $SECRETS/$u@$d.txt)";;
+  del)
+    u=${1:?user}; d=${2:-$DEF_DOMAIN}; valid_user "$u"; valid_domain "$d"
+    has_user "$u" "$d" || { echo "no such mailbox: $u@$d" >&2; exit 3; }
+    sql -e "DELETE FROM mailboxes WHERE email='$u@$d'"
+    onwebs-mailctl purge-mailbox "$u@$d" >/dev/null || true
+    log "del $u@$d (Maildir moved to /var/vmail/$d/.deleted-$u-*, kept 30 days)";;
+  quota)
+    u=${1:?user}; d=${2:?domain}; q=${3:?MB}; valid_user "$u"; valid_domain "$d"; [[ "$q" =~ ^[0-9]+$ ]] || exit 2
+    has_user "$u" "$d" || { echo "no such mailbox: $u@$d" >&2; exit 3; }
+    sql -e "UPDATE mailboxes SET quota_mb=$q WHERE email='$u@$d'"; log "quota $u@$d ${q}MB";;
+  list)
+    d=${1:-$DEF_DOMAIN}; valid_domain "$d"
+    sql -e "SELECT m.email, IF(m.active,'active','DISABLED'), CONCAT(ROUND(IFNULL(q.bytes,0)/1048576,1),'MB / ', IF(m.quota_mb=0,'unlimited',CONCAT(m.quota_mb,'MB'))) FROM mailboxes m JOIN domains dd ON dd.id=m.domain_id LEFT JOIN quota_usage q ON q.username=m.email WHERE dd.name='$d' ORDER BY m.email" | column -t -s $'\t';;
+  domains)
+    sql -e "SELECT d.name, IF(d.active,'active','DISABLED'), COUNT(m.id) FROM domains d LEFT JOIN mailboxes m ON m.domain_id=d.id GROUP BY d.id ORDER BY d.name" | column -t -s $'\t';;
+  sync) echo "not needed any more: Postfix/Dovecot read MariaDB directly";;
+  # internal: used by mail-import.sh — hash on stdin, never on the command line
+  _sethash)
+    u=${1:?}; d=${2:?}; valid_user "$u"; valid_domain "$d"; IFS= read -r h; [ -n "$h" ] || exit 4
+    [[ "$h" =~ ^[A-Za-z0-9{}\$./=+-]+$ ]] || exit 4
+    did=$(domain_id "$d"); [ -n "$did" ] || exit 3
+    if has_user "$u" "$d"; then sql -e "UPDATE mailboxes SET password='$h' WHERE email='$u@$d'"
+    else sql -e "INSERT INTO mailboxes(domain_id,local_part,email,password,quota_mb) VALUES($did,'$u','$u@$d','$h',0)"; fi
+    unset h;;
+  *) sed -n '2,9p' "$0"; exit 1;;
+esac

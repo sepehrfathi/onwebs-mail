@@ -1,0 +1,7 @@
+# OnWebs mail (ویرا وب آریا) — users live in MariaDB onwebs_mail (managed by webmail panel / mail-user)
+driver = mysql
+connect = host=127.0.0.1 dbname=onwebs_mail user=mailsrv password=__MAILSRV_PASS__
+default_pass_scheme = CRYPT
+password_query = SELECT m.email AS user, m.password AS password FROM mailboxes m JOIN domains d ON d.id = m.domain_id WHERE m.email = '%Lu' AND m.active = 1 AND d.active = 1
+user_query = SELECT CONCAT('/var/vmail/', d.name, '/', m.local_part) AS home, 5000 AS uid, 5000 AS gid, CONCAT('*:storage=', m.quota_mb, 'M') AS quota_rule FROM mailboxes m JOIN domains d ON d.id = m.domain_id WHERE m.email = '%Lu' AND m.active = 1 AND d.active = 1
+iterate_query = SELECT m.email AS user FROM mailboxes m JOIN domains d ON d.id = m.domain_id WHERE m.active = 1 AND d.active = 1

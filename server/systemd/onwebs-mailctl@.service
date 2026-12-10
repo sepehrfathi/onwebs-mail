@@ -1,0 +1,12 @@
+[Unit]
+Description=OnWebs mail panel root helper (one request)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/onwebs-mailctl
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+Environment=REMOTE=socket
+TimeoutStartSec=120
+PrivateTmp=yes

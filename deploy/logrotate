@@ -1,0 +1,10 @@
+/var/log/onwebs-webmail/*.log /var/log/onwebs-mailctl.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 webmail adm
+    su root root
+}

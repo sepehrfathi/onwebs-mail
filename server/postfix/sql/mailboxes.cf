@@ -1,0 +1,6 @@
+# OnWebs mail — MariaDB onwebs_mail
+hosts = 127.0.0.1
+user = mailsrv
+password = __MAILSRV_PASS__
+dbname = onwebs_mail
+query = SELECT CONCAT(d.name, '/', m.local_part, '/') FROM mailboxes m JOIN domains d ON d.id = m.domain_id WHERE m.email = '%s' AND m.active = 1 AND d.active = 1

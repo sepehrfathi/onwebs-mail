@@ -1,0 +1,6 @@
+# OnWebs mail — MariaDB onwebs_mail
+hosts = 127.0.0.1
+user = mailsrv
+password = __MAILSRV_PASS__
+dbname = onwebs_mail
+query = SELECT name FROM domains WHERE name = '%s' AND active = 1

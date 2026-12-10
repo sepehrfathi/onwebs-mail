@@ -1,0 +1,8 @@
+app/config/config.php
+app/public/assets/fonts/
+*.env
+!deploy/install.env.example
+*.token
+*.bak*
+.DS_Store
+__pycache__/

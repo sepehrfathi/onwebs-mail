@@ -1,0 +1,14 @@
+# quota_clone -> onwebs_mail.quota_usage (read by the webmail panels)
+connect = host=127.0.0.1 dbname=onwebs_mail user=mailsrv password=__MAILSRV_PASS__
+map {
+  pattern = priv/quota/storage
+  table = quota_usage
+  username_field = username
+  value_field = bytes
+}
+map {
+  pattern = priv/quota/messages
+  table = quota_usage
+  username_field = username
+  value_field = messages
+}

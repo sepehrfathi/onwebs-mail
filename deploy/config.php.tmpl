@@ -1,0 +1,32 @@
+<?php
+/*
+ * OnWebs Mail — configuration (ویرا وب آریا)
+ * To rebrand for another company: change 'brand' below and replace the files in public/assets/brand/
+ * (logo-mark.webp = square logo, favicon.png). Nothing else in the code mentions the brand.
+ */
+return [
+    'brand' => [
+        'product'       => 'ایمیل آنوبز',
+        'admin_product' => 'پنل مدیریت ایمیل',
+        'company'       => 'ویرا وب آریا (OnWebs)',
+        'footer'        => '© ویرا وب آریا — onwebs.ir',
+        'mailer'        => 'OnWebs Webmail',
+        'color'         => '#10377A',
+        'color2'        => '#1d4ed8',
+        'ink'           => '#0b1f45',
+    ],
+    'db'   => ['host' => '127.0.0.1', 'name' => 'onwebs_mail', 'user' => 'mailapp', 'pass' => '__MAILAPP_PASS__'],
+    'imap' => ['host' => '127.0.0.1', 'port' => 993, 'ssl' => true],
+    'smtp' => ['host' => '127.0.0.1', 'port' => 587],
+    'mailctl_socket' => '/run/onwebs-mailctl.sock',
+    'data_dir'       => '/srv/webmail/data',
+    'auth_log'       => '/var/log/onwebs-webmail/auth.log',
+    'timezone'       => 'Asia/Tehran',
+    'session_idle'   => 3600,      // seconds without activity before logout
+    'session_max'    => 43200,     // absolute session length
+    'max_upload_mb'  => 25,
+    'mail_host'      => '__MAIL_HOST__',
+    'webmail_url'    => 'https://__WEBMAIL_HOST__',
+    'server_ip'      => '__SERVER_IP__',
+    'limits' => ['ip_fails' => 15, 'user_fails' => 6, 'max_recipients' => 100],
+];

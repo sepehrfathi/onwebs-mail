@@ -1,0 +1,252 @@
+#!/usr/bin/php
+<?php
+/*
+ * onwebs-mailctl — narrow root helper for the OnWebs mail panel (ویرا وب آریا)
+ *
+ * Runs as root, one process per connection on /run/onwebs-mailctl.sock (systemd socket, Accept=yes,
+ * socket group "webmail"). Also usable from the root shell:  onwebs-mailctl <cmd> [arg]
+ *
+ * Design rule: the helper never trusts the caller's intent. It only *realises the state that is in
+ * MariaDB* (onwebs_mail) for one validated name:
+ *   sieve <email>         write/remove the vacation sieve script from mailboxes.vacation_*
+ *   kick <email>          disconnect IMAP/POP sessions (after password change / disable)
+ *   purge-mailbox <email> move Maildir aside — only if the address is NOT in the DB any more
+ *   setup-domain <domain> create /var/vmail/<domain>, DKIM key + KeyTable/SigningTable — only if in DB
+ *   purge-domain <domain> move /var/vmail/<domain> aside — only if the domain is NOT in the DB any more
+ *   dkim <domain>         print the DKIM TXT value (public key) — only if in DB
+ *   usage [domain]        refresh quota_usage from Dovecot (doveadm quota get)
+ *   gc                    delete moved-aside Maildirs older than 30 days (root/cron only)
+ * Output: one JSON line {"ok":bool, ...}. Nothing here prints passwords or hashes.
+ */
+declare(strict_types=1);
+umask(0027);
+const VMAIL = '/var/vmail';
+const SIEVE = '/var/lib/onwebs-mail/sieve';
+const DKIM_DIR = '/etc/opendkim/keys';
+const SELECTOR = 'onwebs1';
+const LOG = '/var/log/onwebs-mailctl.log';
+const KEEP_DAYS = 30;
+
+function out(array $a): never { echo json_encode($a, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), "\n"; exit($a['ok'] ? 0 : 1); }
+function fail(string $m): never { logl("ERR $m"); out(['ok' => false, 'error' => $m]); }
+function logl(string $m): void { @file_put_contents(LOG, date('Y-m-d H:i:s') . " [" . (getenv('REMOTE') ?: 'cli') . "] $m\n", FILE_APPEND | LOCK_EX); }
+function valid_domain(string $d): bool { return strlen($d) <= 253 && (bool)preg_match('/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/', $d); }
+function valid_email(string $e): bool {
+    if (!preg_match('/^([a-z0-9][a-z0-9._+-]{0,63})@(.+)$/', $e, $m)) return false;
+    return valid_domain($m[2]) && !str_contains($m[1], '..');
+}
+function run(array $argv, ?string &$stdout = null): int {
+    $p = proc_open($argv, [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    if (!is_resource($p)) return 127;
+    $stdout = stream_get_contents($pipes[1]); stream_get_contents($pipes[2]);
+    fclose($pipes[1]); fclose($pipes[2]);
+    return proc_close($p);
+}
+function db(): mysqli {
+    static $db = null;
+    if ($db) return $db;
+    $ini = parse_ini_file('/etc/onwebs-mail/mailctl.ini', false, INI_SCANNER_RAW);
+    if (!$ini) fail('config');
+    mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+    $db = new mysqli('127.0.0.1', $ini['user'], $ini['password'], $ini['dbname']);
+    $db->set_charset('utf8mb4');
+    return $db;
+}
+function q(string $sql, array $params = []): array {
+    $st = db()->prepare($sql);
+    if ($params) $st->bind_param(str_repeat('s', count($params)), ...$params);
+    $st->execute(); $r = $st->get_result();
+    return $r ? $r->fetch_all(MYSQLI_ASSOC) : [];
+}
+function chown_r(string $path, string $u, string $g): void { run(['/bin/chown', '-R', "$u:$g", $path]); }
+function sieve_str(string $s): string { return '"' . str_replace(['\\', '"'], ['\\\\', '\\"'], $s) . '"'; }
+
+// ---------- commands ----------
+function cmd_sieve(string $email): never {
+    if (!valid_email($email)) fail('bad email');
+    [$local, $domain] = explode('@', $email, 2);
+    $dir = SIEVE . "/$domain/$local";
+    $rows = q('SELECT m.email, m.active, m.vacation_active, m.vacation_subject, m.vacation_body, m.vacation_start, m.vacation_end
+               FROM mailboxes m JOIN domains d ON d.id=m.domain_id WHERE m.email=? AND d.active=1', [$email]);
+    $m = $rows[0] ?? null;
+    if (!$m || !$m['active'] || !$m['vacation_active'] || trim((string)$m['vacation_body']) === '') {
+        if (is_dir($dir)) { run(['/bin/rm', '-rf', '--', $dir]); }
+        logl("sieve off $email"); out(['ok' => true, 'vacation' => false]);
+    }
+    // addresses that also land in this mailbox (aliases pointing here) count as "me" for vacation
+    $addrs = [$email];
+    foreach (q('SELECT source, destination FROM aliases WHERE active=1 AND FIND_IN_SET(?, REPLACE(destination," ",""))', [$email]) as $a)
+        if (valid_email($a['source'])) $addrs[] = $a['source'];
+    $subject = trim((string)$m['vacation_subject']) !== '' ? (string)$m['vacation_subject'] : 'پاسخ خودکار';
+    $subject = preg_replace('/[\r\n]+/', ' ', $subject);
+    $body = str_replace("\r\n", "\n", (string)$m['vacation_body']);
+    $conds = [];
+    if ($m['vacation_start']) $conds[] = 'currentdate :value "ge" "date" ' . sieve_str((string)$m['vacation_start']);
+    if ($m['vacation_end'])   $conds[] = 'currentdate :value "le" "date" ' . sieve_str((string)$m['vacation_end']);
+    $vac = 'vacation :days 1 :subject ' . sieve_str($subject) . ' :addresses [' . implode(', ', array_map('sieve_str', $addrs)) . "]\n  " . sieve_str($body) . ";\n";
+    $script = "# Managed by OnWebs mail panel — do not edit (overwritten)\nrequire [\"vacation\", \"date\", \"relational\"];\n"
+        . ($conds ? 'if allof (' . implode(', ', $conds) . ") {\n  $vac}\n" : $vac);
+    $scripts = "$dir/scripts";
+    if (!is_dir($scripts)) mkdir($scripts, 0700, true);
+    file_put_contents("$scripts/vacation.sieve.tmp", $script);
+    rename("$scripts/vacation.sieve.tmp", "$scripts/vacation.sieve");
+    @unlink("$dir/active.sieve"); symlink('scripts/vacation.sieve', "$dir/active.sieve");
+    @unlink("$scripts/vacation.svbin");
+    chown_r(SIEVE . "/$domain", 'vmail', 'vmail');
+    run(['/usr/bin/sievec', "$scripts/vacation.sieve"], $o);   // compile now: syntax errors surface here
+    chown_r($dir, 'vmail', 'vmail');
+    if (!is_file("$scripts/vacation.svbin")) { run(['/bin/rm', '-rf', '--', $dir]); fail('sieve compile failed'); }
+    logl("sieve on $email"); out(['ok' => true, 'vacation' => true]);
+}
+
+function cmd_kick(string $email): never {
+    if (!valid_email($email)) fail('bad email');
+    run(['/usr/bin/doveadm', 'kick', $email]);
+    logl("kick $email"); out(['ok' => true]);
+}
+
+function cmd_purge_mailbox(string $email): never {
+    if (!valid_email($email)) fail('bad email');
+    if (q('SELECT id FROM mailboxes WHERE email=?', [$email])) fail('mailbox still exists in database');
+    [$local, $domain] = explode('@', $email, 2);
+    run(['/usr/bin/doveadm', 'kick', $email]);
+    $src = VMAIL . "/$domain/$local";
+    $res = ['ok' => true, 'moved' => false];
+    if (is_dir($src) && !is_link($src)) {
+        $dst = VMAIL . "/$domain/.deleted-$local-" . date('Ymd-His');
+        if (!rename($src, $dst)) fail('move failed');
+        $res['moved'] = true;
+    }
+    if (is_dir(SIEVE . "/$domain/$local")) run(['/bin/rm', '-rf', '--', SIEVE . "/$domain/$local"]);
+    q('DELETE FROM quota_usage WHERE username=?', [$email]);
+    logl("purge-mailbox $email (kept " . KEEP_DAYS . " days)"); out($res);
+}
+
+function dkim_txt(string $domain): string {
+    $f = DKIM_DIR . "/$domain/" . SELECTOR . '.txt';
+    if (!is_file($f)) return '';
+    $raw = file_get_contents($f);
+    preg_match_all('/"([^"]*)"/', $raw, $m);
+    return implode('', $m[1]);
+}
+
+function cmd_setup_domain(string $domain): never {
+    if (!valid_domain($domain)) fail('bad domain');
+    if (!q('SELECT id FROM domains WHERE name=?', [$domain])) fail('domain not in database');
+    $vd = VMAIL . "/$domain";
+    if (!is_dir($vd)) { mkdir($vd, 0770); chown($vd, 'vmail'); chgrp($vd, 'vmail'); }
+    $kd = DKIM_DIR . "/$domain";
+    $changed = false;
+    if (!is_file("$kd/" . SELECTOR . '.private')) {
+        if (!is_dir($kd)) mkdir($kd, 0700);
+        if (run(['/usr/sbin/opendkim-genkey', '-b', '2048', '-d', $domain, '-D', $kd, '-s', SELECTOR, '-v']) !== 0) fail('dkim keygen failed');
+        touch("$kd/.onwebs-mail-generated");   // marker: purge-domain may remove only keys WE generated
+        chown_r($kd, 'opendkim', 'opendkim'); chmod($kd, 0700);
+        $changed = true;
+    }
+    $kt = '/etc/opendkim/KeyTable'; $st = '/etc/opendkim/SigningTable';
+    $key = SELECTOR . "._domainkey.$domain";
+    foreach ([[$kt, "$key $domain:" . SELECTOR . ":$kd/" . SELECTOR . '.private'], [$st, "*@$domain $key"]] as [$file, $line]) {
+        $cur = (string)file_get_contents($file);
+        if (!preg_match('/^' . preg_quote(explode(' ', $line)[0], '/') . ' /m', $cur)) {
+            copy($file, "$file.bak-" . date('Ymd-His'));
+            file_put_contents($file, rtrim($cur, "\n") . "\n$line\n", LOCK_EX);
+            $changed = true;
+        }
+    }
+    if ($changed) run(['/bin/systemctl', 'reload-or-restart', 'opendkim']);
+    logl("setup-domain $domain" . ($changed ? ' (dkim updated)' : ''));
+    out(['ok' => true, 'dkim' => dkim_txt($domain), 'selector' => SELECTOR]);
+}
+
+function cmd_purge_domain(string $domain): never {
+    if (!valid_domain($domain)) fail('bad domain');
+    if (q('SELECT id FROM domains WHERE name=?', [$domain])) fail('domain still exists in database');
+    $vd = VMAIL . "/$domain";
+    $res = ['ok' => true, 'moved' => false];
+    if (is_dir($vd)) {
+        // a domain whose mail lives on a bind-mounted client volume is left in place (owner decides)
+        $mounted = run(['/usr/bin/mountpoint', '-q', $vd]) === 0;
+        if (!$mounted) { rename($vd, VMAIL . "/.deleted-domain-$domain-" . date('Ymd-His')); $res['moved'] = true; }
+        else $res['note'] = 'mountpoint kept';
+    }
+    if (is_dir(SIEVE . "/$domain")) run(['/bin/rm', '-rf', '--', SIEVE . "/$domain"]);
+    // DKIM: remove only keys this tool generated (pre-existing keys of sites/other domains are never touched)
+    $kd = DKIM_DIR . "/$domain";
+    if (is_file("$kd/.onwebs-mail-generated")) {
+        $key = SELECTOR . "._domainkey.$domain";
+        foreach (['/etc/opendkim/KeyTable' => "/^" . preg_quote($key, '/') . " .*\\n?/m", '/etc/opendkim/SigningTable' => "/^\\*@" . preg_quote($domain, '/') . " " . preg_quote($key, '/') . "\\s*\\n?/m"] as $file => $re) {
+            $cur = (string)file_get_contents($file);
+            $new = preg_replace($re, '', $cur);
+            if ($new !== null && $new !== $cur) { copy($file, "$file.bak-" . date('Ymd-His')); file_put_contents($file, $new, LOCK_EX); }
+        }
+        rename($kd, DKIM_DIR . "/.deleted-$domain-" . date('Ymd-His'));
+        run(['/bin/systemctl', 'reload-or-restart', 'opendkim']);
+        $res['dkim_removed'] = true;
+    }
+    logl("purge-domain $domain"); out($res);
+}
+
+function cmd_dkim(string $domain): never {
+    if (!valid_domain($domain)) fail('bad domain');
+    if (!q('SELECT id FROM domains WHERE name=?', [$domain])) fail('domain not in database');
+    out(['ok' => true, 'dkim' => dkim_txt($domain), 'selector' => SELECTOR]);
+}
+
+function cmd_usage(string $domain = ''): never {
+    if ($domain !== '' && !valid_domain($domain)) fail('bad domain');
+    $users = $domain === ''
+        ? q('SELECT m.email FROM mailboxes m JOIN domains d ON d.id=m.domain_id WHERE m.active=1 AND d.active=1')
+        : q('SELECT m.email FROM mailboxes m JOIN domains d ON d.id=m.domain_id WHERE m.active=1 AND d.active=1 AND d.name=?', [$domain]);
+    $n = 0;
+    foreach ($users as $u) {
+        $e = $u['email']; if (!valid_email($e)) continue;
+        if (run(['/usr/bin/doveadm', '-f', 'tab', 'quota', 'get', '-u', $e], $o) !== 0) continue;
+        $bytes = 0; $msgs = 0;
+        foreach (explode("\n", trim((string)$o)) as $line) {
+            $c = explode("\t", $line);
+            if (count($c) < 4) continue;
+            if ($c[1] === 'STORAGE') $bytes = (int)$c[2] * 1024;
+            if ($c[1] === 'MESSAGE') $msgs = (int)$c[2];
+        }
+        q('INSERT INTO quota_usage(username,bytes,messages) VALUES(?,?,?) ON DUPLICATE KEY UPDATE bytes=VALUES(bytes), messages=VALUES(messages)', [$e, (string)$bytes, (string)$msgs]);
+        $n++;
+    }
+    out(['ok' => true, 'updated' => $n]);
+}
+
+function cmd_gc(): never {
+    if (getenv('REMOTE')) fail('cli only');
+    $n = 0; $limit = time() - KEEP_DAYS * 86400;
+    foreach (array_merge(glob(VMAIL . '/*/.deleted-*', GLOB_ONLYDIR) ?: [], glob(VMAIL . '/.deleted-domain-*', GLOB_ONLYDIR) ?: []) as $d) {
+        if (filemtime($d) < $limit && preg_match('#^/var/vmail/(.+/)?\.deleted-#', $d)) { run(['/bin/rm', '-rf', '--', $d]); $n++; logl("gc removed $d"); }
+    }
+    out(['ok' => true, 'removed' => $n]);
+}
+
+// ---------- dispatch ----------
+if (getenv('LISTEN_FDS') !== false || getenv('REMOTE')) {
+    // socket mode: one JSON request line on stdin
+    $line = fgets(STDIN, 4096);
+    $req = json_decode((string)$line, true);
+    if (!is_array($req) || !isset($req['cmd'])) fail('bad request');
+    $cmd = (string)$req['cmd']; $arg = strtolower(trim((string)($req['arg'] ?? '')));
+} else {
+    if (posix_geteuid() !== 0) fail('run as root');
+    $cmd = $argv[1] ?? ''; $arg = strtolower(trim($argv[2] ?? ''));
+}
+try {
+    match ($cmd) {
+        'sieve' => cmd_sieve($arg),
+        'kick' => cmd_kick($arg),
+        'purge-mailbox' => cmd_purge_mailbox($arg),
+        'setup-domain' => cmd_setup_domain($arg),
+        'purge-domain' => cmd_purge_domain($arg),
+        'dkim' => cmd_dkim($arg),
+        'usage' => cmd_usage($arg),
+        'gc' => cmd_gc(),
+        default => fail('unknown command'),
+    };
+} catch (Throwable $e) {
+    fail('internal error');
+}

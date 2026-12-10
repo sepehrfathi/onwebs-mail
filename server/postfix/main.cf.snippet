@@ -1,0 +1,24 @@
+# Add/replace in /etc/postfix/main.cf (Postfix 3.8 with postfix-mysql). Back up main.cf first.
+virtual_mailbox_domains = proxy:mysql:/etc/postfix/sql/domains.cf
+virtual_mailbox_maps    = proxy:mysql:/etc/postfix/sql/mailboxes.cf
+virtual_alias_maps      = proxy:mysql:/etc/postfix/sql/aliases.cf
+virtual_transport       = lmtp:unix:private/dovecot-lmtp
+smtpd_sender_login_maps = proxy:mysql:/etc/postfix/sql/senders.cf
+proxy_read_maps = $local_recipient_maps $mydestination $virtual_alias_maps $virtual_alias_domains $virtual_mailbox_maps $virtual_mailbox_domains $relay_recipient_maps $relay_domains $canonical_maps $sender_canonical_maps $recipient_canonical_maps $relocated_maps $transport_maps $mynetworks $smtpd_sender_login_maps
+# quota-status first, so over-quota mail is refused at RCPT time (also for local/webmail submissions)
+smtpd_recipient_restrictions = check_policy_service unix:private/quota-status, permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_unknown_recipient_domain
+onwebs_mua_recipient_restrictions = check_policy_service unix:private/quota-status, permit_sasl_authenticated, reject
+smtpd_sasl_type = dovecot
+smtpd_sasl_path = private/auth
+# master.cf — enable submission (587) and smtps (465) with these -o options:
+#   submission inet n - y - - smtpd
+#     -o syslog_name=postfix/submission
+#     -o smtpd_tls_security_level=encrypt
+#     -o smtpd_sasl_auth_enable=yes
+#     -o smtpd_client_restrictions=permit_sasl_authenticated,reject
+#     -o smtpd_sender_restrictions=reject_sender_login_mismatch
+#     -o smtpd_recipient_restrictions=$onwebs_mua_recipient_restrictions
+#   smtps inet n - y - - smtpd
+#     -o syslog_name=postfix/smtps
+#     -o smtpd_tls_wrappermode=yes
+#     (same sasl/client/sender/recipient options as submission)

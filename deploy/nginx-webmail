@@ -1,0 +1,69 @@
+# __WEBMAIL_HOST__ — OnWebs Mail: webmail + mail admin panels. nginx -> php8.3-fpm pool "webmail". Rendered by deploy/install.sh
+server {
+    listen 80;
+    listen [::]:80;
+    server_name __WEBMAIL_HOST__;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/letsencrypt; default_type text/plain; }
+    location / { return 301 https://$host$request_uri; }
+}
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name __WEBMAIL_HOST__;
+    ssl_certificate     __TLS_CERT__;
+    ssl_certificate_key __TLS_KEY__;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:webmail_ssl:5m;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    access_log /var/log/nginx/webmail.access.log;
+    error_log  /var/log/nginx/webmail.error.log warn;
+    root /srv/webmail/app/public;
+    client_max_body_size 32m;
+    client_body_timeout 120s;
+    limit_conn webmail_conn 40;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/letsencrypt; default_type text/plain; }
+    location ^~ /assets/ {
+        expires 7d; add_header Cache-Control "public"; add_header X-Content-Type-Options nosniff;
+        try_files $uri =404;
+    }
+    location = /favicon.ico { return 204; access_log off; }
+    location ~ ^/(admin/)?login$ {
+        limit_req zone=webmail_login burst=5 nodelay;
+        limit_req zone=webmail_app burst=40 nodelay;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /srv/webmail/app/public/index.php;
+        fastcgi_param HTTPS on;
+        fastcgi_pass unix:/run/php/php8.3-fpm-webmail.sock;
+    }
+    location / {
+        limit_req zone=webmail_app burst=80 nodelay;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /srv/webmail/app/public/index.php;
+        fastcgi_param HTTPS on;
+        fastcgi_pass unix:/run/php/php8.3-fpm-webmail.sock;
+        fastcgi_read_timeout 180s;
+    }
+}
+
+# Mail client auto-setup: autoconfig.<any domain> / autodiscover.<any domain> (clients CNAME/A these to this server)
+server {
+    listen 80;
+    listen [::]:80;
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name ~^autoconfig\. ~^autodiscover\.;
+    ssl_certificate __TLS_CERT__;
+    ssl_certificate_key __TLS_KEY__;
+    access_log /var/log/nginx/onwebs-autoconfig.access.log;
+    client_max_body_size 16k;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/letsencrypt; default_type text/plain; }
+    location ~ ^/(mail/config-v1\.1\.xml|\.well-known/autoconfig/mail/config-v1\.1\.xml|autodiscover/autodiscover\.xml)$ {
+        limit_req zone=webmail_app burst=20 nodelay;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /srv/webmail/app/public/autoconfig.php;
+        fastcgi_param HTTP_PROXY "";
+        fastcgi_pass unix:/run/php/php8.3-fpm-webmail.sock;
+    }
+    location ~* ^/autodiscover/autodiscover\.xml$ { return 404; }
+    location / { return 404; }
+}
